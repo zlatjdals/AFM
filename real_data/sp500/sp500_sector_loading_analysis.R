@@ -14,30 +14,7 @@ for (pkg in required) {
   library(pkg, character.only = TRUE)
 }
 
-mean_Gamma_sqrtLambda <- function(draws, align = c("none","sign"), p){
-  align <- match.arg(align)
-  S <- length(draws$Gamma)
-  G_ref <- diag(1, nrow = p, ncol = length(draws$Gamma[[1]]) / p)
-  
-  p2 <- nrow(G_ref)
-  k  <- ncol(G_ref)
-  acc <- matrix(0, p2, k)
-  
-  align_sign <- function(G, G0){
-    s <- sign(colSums(G * G0))
-    s[s == 0] <- 1
-    G %*% diag(s, k)
-  }
-  
-  for (s in seq_len(S)) {
-    G <- matrix(draws$Gamma[[s]], nrow = p)
-    L <- draws$Lambda[[s]]
-    Ld <- if (is.null(dim(L))) diag(sqrt(as.vector(L)), k) else diag(sqrt(diag(L)), k)
-    if (align == "sign") G <- align_sign(G, G_ref)
-    acc <- acc + (G %*% Ld)
-  }
-  acc / S
-}
+source(file.path("R", "utils.R"))
 
 # 1. Retrieve the S&P 500 constituent list from Wikipedia
 get_sp500_structure <- function() {
@@ -114,7 +91,8 @@ Rcpp::sourceCpp(file.path("src", "static_afm_sampler.cpp"))
 n <- nrow(X_ret)
 p <- ncol(X_ret)
 
-S   <- crossprod(X_ret) / n
+X_afm <- scale(X_ret)
+S   <- crossprod(X_afm) / n
 evS <- eigen(S)
 sp  <- evS$values[1:k_factors]
 
@@ -126,7 +104,7 @@ nu <- 2 * p + 1
 S0 <- diag(p)
 
 res <- gibbs_factor_full_sigma_timed(
-  scale(X_ret),
+  X_afm,
   k_factors,
   iter,
   burnin,
@@ -140,12 +118,13 @@ res <- gibbs_factor_full_sigma_timed(
   evS$vectors[, 1:k_factors],
   sp,
   Sigma_init = diag(1, p),
-  Z_init     = t(evS$vectors[, 1:k_factors]) %*% t(X_ret),
+  Z_init     = t(evS$vectors[, 1:k_factors]) %*% t(X_afm),
   verbose    = TRUE
 )
 
 # AFM loadings
-afm_loadings_mat <- mean_Gamma_sqrtLambda(res, align = "sign", p = p)
+afm_loadings_mat <- mean_Gamma_sqrtLambda(res, align = "sign", p = p, reference = diag(1, p, k_factors))
+afm_loadings_mat <- sweep(afm_loadings_mat, 1, attr(X_afm, "scaled:scale"), "*")
 colnames(afm_loadings_mat) <- paste0("V", 1:k_factors)
 
 afm_loadings_df <- as.data.frame(afm_loadings_mat)
@@ -257,7 +236,6 @@ print(p_afm)
 print(p_pca)
 
 ggsave(file.path(output_dir, "sp500_afm_loading_heatmap.png"), p_afm, width = 8, height = 10, dpi = 300)
-ggsave(file.path(output_dir, "sp500_pca_loading_heatmap.png"), p_pca, width = 8, height = 10, dpi = 300)
 write.csv(sector_map, file.path(output_dir, "sp500_selected_sector_map.csv"), row.names = FALSE)
 write.csv(afm_loadings_df, file.path(output_dir, "sp500_afm_loadings.csv"), row.names = FALSE)
-write.csv(pca_loadings_df, file.path(output_dir, "sp500_pca_loadings.csv"), row.names = FALSE)
+
