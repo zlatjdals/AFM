@@ -10,6 +10,7 @@ The code implements a Bayesian approximate factor model based on a spiked-covari
 
 ```text
 .
+├── README.md
 ├── R/
 │   ├── utils.R
 │   └── pml_bai_ng_estimator.R
@@ -20,22 +21,14 @@ The code implements a Bayesian approximate factor model based on a spiked-covari
 │   ├── simulation_covariance_recovery.R
 │   └── summarize_simulation.R
 └── real_data/
-    ├── sp500/
+    └── sp500/
         └── sp500_sector_loading_analysis.R
 ```
 
 ## R package dependencies
 
-The scripts install missing CRAN packages automatically where possible. Main dependencies are:
-
-```r
-Rcpp, RcppArmadillo, mvtnorm, POET, dplyr, tidyr, ggplot2, tibble, readr,
-tidyverse, tidyquant, zoo, lubridate, dfms, BVAR, vars, frenchdata,
-rvest, scales, viridis, stringr, purrr, forcats, rstiefel, GPArotation,
-httr2, jsonlite
-```
-
-The C++ files require `Rcpp` and `RcppArmadillo`.
+The simulation uses `Rcpp`, `RcppArmadillo`, `mvtnorm`, and `POET`. The summary script uses `dplyr` and `tidyr`.
+The S&P 500 analysis also uses `tidyverse`, `tidyquant`, `lubridate`, `reshape2`, `viridis`, `dfms`, `rvest`, and `scales`.
 
 ## Simulation
 
@@ -68,7 +61,7 @@ Run from the repository root:
 Rscript real_data/sp500/sp500_sector_loading_analysis.R
 ```
 
-This script downloads the S&P 500 constituent table from Wikipedia and monthly stock prices through `tidyquant`, estimates the proposed AFM loadings, compares them with PCA loadings, and saves heatmaps and loading tables under `outputs/sp500/`.
+This script downloads the S&P 500 constituent table from Wikipedia and monthly stock prices through `tidyquant`, estimates the proposed AFM loadings and saves heatmaps and loading tables under `outputs/sp500/`.
 
 ## Included comparison baselines
 
