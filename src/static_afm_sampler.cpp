@@ -1,6 +1,8 @@
 #include <RcppArmadillo.h>
 #include <chrono>
 #include <cmath>
+#include <functional>
+#include <limits>
 
 // [[Rcpp::depends(RcppArmadillo)]]
 
@@ -25,19 +27,13 @@ double rinv_gamma(double alpha, double beta){
 inline void givens_rotate_cols(arma::mat& Q, int u, int v, double c, double s, double eps1){
   arma::vec cu = Q.col(u);
   arma::vec cv = Q.col(v);
-  Q.col(u) =  eps1 * ( c * cu - s * cv );
-  Q.col(v) =  s * cu + c * cv;
+  Q.col(u) =  eps1 * (c * cu + s * cv);
+  Q.col(v) =  -s * cu + c * cv;
 }
 
 inline double logsumexp2(double a, double b){
   double m = std::max(a,b);
   return m + std::log(std::exp(a-m) + std::exp(b-m));
-}
-
-inline double wrap_angle(double th){
-  th = std::fmod(th + M_PI, 2.0*M_PI);
-  if (th < 0) th += 2.0*M_PI;
-  return th - M_PI;                 // now th ∈ (-π, π]
 }
 
 // Givens Rotation for Symmetric Matrix M update (M = R^T M R)
@@ -52,17 +48,17 @@ inline void rotate_sym_matrix(arma::mat& M, int u, int v, double c, double s){
   double m_vv = M(v,v);
   double m_uv = M(u,v);
   
-  double m_uu_new = c*c*m_uu - 2.0*c*s*m_uv + s*s*m_vv;
-  double m_vv_new = s*s*m_uu + 2.0*c*s*m_uv + c*c*m_vv;
-  double m_uv_new = c*s*(m_uu - m_vv) + (c*c - s*s)*m_uv;
+  double m_uu_new = c*c*m_uu + 2.0*c*s*m_uv + s*s*m_vv;
+  double m_vv_new = s*s*m_uu - 2.0*c*s*m_uv + c*c*m_vv;
+  double m_uv_new = c*s*(m_vv - m_uu) + (c*c - s*s)*m_uv;
   
   for(int k=0; k<p; ++k){
     if(k == u || k == v) continue;
     double muk = Mu(k);
     double mvk = Mv(k);
     
-    M(k,u) = M(u,k) = c * muk - s * mvk;
-    M(k,v) = M(v,k) = s * muk + c * mvk;
+    M(k,u) = M(u,k) = c * muk + s * mvk;
+    M(k,v) = M(v,k) = -s * muk + c * mvk;
   }
   
   M(u,u) = m_uu_new;
@@ -76,69 +72,37 @@ inline std::vector<std::pair<int,int>> make_random_pairs(int p){
   std::vector<std::pair<int,int>> pairs;
   for(int i=0; i+1<p; i+=2)
     pairs.emplace_back( (int)perm[i], (int)perm[i+1] );
-  if(p % 2 == 1){ 
-    int u = (int)perm[p-1];
-    int v = (int)perm[(int)std::floor(R::runif(0.0, (double)(p-1)))];
-    if(v==u) v = (v+1) % p;
-    pairs.emplace_back(u,v);
-  }
+
   return pairs;
 }
 
-// Slice Sampler for Circular Domain (Theta)
-inline double slice_sample_theta(const std::function<double(double)>& logp,
-                                 double w = 0.1, int m = 50,
-                                 int max_shrink = 1000)
-{
-  const double theta0 = 0.0;
-  const double logp0  = logp(theta0);
-  const double logy   = logp0 + std::log(R::runif(0.0, 1.0));
-  
-  double U  = R::runif(0.0,  1.0);
-  double L  = theta0 - w * U;
-  double Rr = L + w;
-  
-  int J = static_cast<int>(std::floor(m * R::runif(0.0, 1.0)));
-  int K = (m - 1) - J;
-  while (J-- > 0 && logp(L) > logy)  L -= w;
-  while (K-- > 0 && logp(Rr) > logy) Rr += w;
-  
-  for (int it = 0; it < max_shrink; ++it) {
-    double th = R::runif(L, Rr);
-    double lp = logp(th);
-    if (lp >= logy) return th;
-    if (th < theta0) L = th; else Rr = th;
-    if (Rr - L < 1e-9) break; 
+// Cut the circle at the first uniform proposal. Zero is the current angle.
+inline double slice_sample_theta(const std::function<double(double)>& logp) {
+  const double log_current = logp(0.0);
+  if (!std::isfinite(log_current)) Rcpp::stop("Invalid initial circular slice density");
+  const double height = log_current - R::rexp(1.0);
+  double theta = R::runif(0.0, 2.0 * M_PI);
+  double left = theta - 2.0 * M_PI, right = theta;
+  while (true) {
+    if (logp(theta) >= height) return theta;
+    if (theta < 0.0) left = theta; else right = theta;
+    theta = R::runif(left, right);
+    Rcpp::checkUserInterrupt();
   }
-  return theta0;
 }
 
-// Slice Sampler for Interval Domain (Eigenvalues)
+// The full, fixed support is also a valid initial bracket for disconnected slices.
 inline double slice_sample_interval(const std::function<double(double)>& logp,
-                                    double x0, double lb, double ub, double w = 0.5)
-{
-  if(x0 < lb) x0 = lb + 1e-6;
-  if(x0 > ub) x0 = ub - 1e-6;
-  
-  double logp0 = logp(x0);
-  if(!std::isfinite(logp0)){ x0 = (lb + ub)/2.0; logp0 = logp(x0); }
-  
-  double logy = logp0 + std::log(R::runif(0.0, 1.0));
-  double U = R::runif(0.0, 1.0);
-  double L = x0 - w * U;
-  double Rr = L + w;
-  
-  L = std::max(L, lb);
-  Rr = std::min(Rr, ub);
-  
-  for(int i=0; i<100; ++i){
-    double x_prop = R::runif(L, Rr);
-    double lp_prop = logp(x_prop);
-    if(lp_prop >= logy) return x_prop;
-    if(x_prop < x0) L = x_prop; else Rr = x_prop;
-    if((Rr - L) < 1e-9) break;
+                                    double current, double left, double right) {
+  const double log_current = logp(current);
+  if (!std::isfinite(log_current)) Rcpp::stop("Invalid initial slice density");
+  const double height = log_current - R::rexp(1.0);
+  while (true) {
+    const double proposal = R::runif(left, right);
+    if (logp(proposal) >= height) return proposal;
+    if (proposal < current) left = proposal; else right = proposal;
+    Rcpp::checkUserInterrupt();
   }
-  return x0;
 }
 
 // =================================================================================
@@ -174,16 +138,27 @@ Rcpp::List gibbs_factor_full_sigma_timed(
   int n = X.n_rows, p = X.n_cols;
   arma::mat Y = X.t(); 
   
-  // Initialize a_vec
-  arma::mat S_emp = Y * Y.t();
-  arma::vec eigen_S;
-  arma::eig_sym(eigen_S, S_emp / n);
-  eigen_S = arma::reverse(eigen_S);
-  if (p > n && (a_vec.n_elem == 0 || a_vec(0) == 0)) {
-    double mean_non_sp = arma::mean(eigen_S.subvec(k,n-1));
-    a_vec = n * (mean_non_sp) / (eigen_S.subvec(0, k-1) - mean_non_sp) / 2 + 2;
+  if (k < 1 || k >= p || iter < 1 || burnin < 0 || burnin >= iter || thin < 1)
+    stop("Require 1 <= k < p, 0 <= burnin < iter, and thin >= 1");
+  if (a_vec.n_elem == 0 || a_vec(0) == 0) {
+    if (k >= std::min(n, p)) stop("A5 requires a nonempty sample noise spectrum");
+    // A5 permits the mean of the trailing min(n,p)-k sample eigenvalues for t.
+    arma::vec values;
+    if (p > n) eig_sym(values, X * X.t() / n);
+    else eig_sym(values, X.t() * X / n);
+    values = reverse(values);
+    double t = mean(values.tail(values.n_elem - k));
+    if (!(t > 0.0 && values(k - 1) > t)) stop("A5 requires positive, separated spikes");
+    a_vec = 2.0 + (n * t / 2.0) / (values.head(k) - t);
   }
-  
+  if (a_vec.n_elem != static_cast<unsigned>(k) || !a_vec.is_finite() ||
+      any(a_vec <= 1.0) || !(q_hyper > 0.0))
+    stop("Require k inverse-gamma shapes a_j > 1 and h > 0");
+
+  // Public nu0 is conventional IW degrees of freedom. The paper uses the
+  // determinant exponent (nu0 + p + 1)/2 for the same prior.
+  const double posterior_exponent = 0.5 * (nu0 + p + 1.0) + 0.5 * n;
+
   // Initial values
   arma::mat Gamma = Gamma_init;
   arma::vec Lambda = Lambda_init;
@@ -193,6 +168,11 @@ Rcpp::List gibbs_factor_full_sigma_timed(
   arma::vec d_u; 
   arma::mat Gamma_u; 
   eig_sym(d_u, Gamma_u, Sigma_init); 
+  if (!(b0 > 0 && b1 > b0) || d_u.min() < b0 || d_u.max() > b1)
+    stop("Initial residual eigenvalues must lie within the positive prior bounds");
+  // Identity starts have tied eigenvalues, where the spectral Jacobian is zero.
+  if (any(diff(d_u) == 0.0))
+    d_u = 0.9999 * d_u + 0.0001 * linspace<vec>(b0, b1, p);
   arma::vec inv_d_u = 1.0 / d_u;
   arma::mat Sigma = Sigma_init; 
   
@@ -266,7 +246,7 @@ Rcpp::List gibbs_factor_full_sigma_timed(
     arma::mat T_A = Gamma_u.t() * mod_Q;
     T_A.each_col() %= inv_d_u;
     arma::mat AQ = Gamma_u * T_A;
-    arma::mat QtF  = mod_Q.t() * mod_F;   // p×p
+    const arma::mat QtF = mod_Q.t() * mod_F;   // p×p
     
     // Detailed rotation logic follows the same structure as before
     auto pairs_g = make_random_pairs(p);
@@ -280,10 +260,6 @@ Rcpp::List gibbs_factor_full_sigma_timed(
         givens_rotate_cols(mod_Q, u, v, c, s, eps1);
         givens_rotate_cols(AQ, u, v, c, s, eps1);
         
-        arma::uvec idx = { (arma::uword)u, (arma::uword)v };
-        arma::mat R(2,2); R << eps1*c << -eps1*s << arma::endr
-                            <<     s  <<      c  << arma::endr;
-        QtF.rows(idx) = R.t() * QtF.rows(idx);
         continue;
       }
       // Loading rotation logic; extend here if needed
@@ -298,29 +274,21 @@ Rcpp::List gibbs_factor_full_sigma_timed(
       auto logp_cached = [&](double th, double eps1)->double{
         double c = std::cos(th), s = std::sin(th);
         double c2=c*c, s2=s*s, sc=s*c;
-        double dL  = eps1*(Buu*c - Bvu*s) + (Buv*s + Bvv*c);
-        double dK  = ( c2*t11 - 2.0*sc*t12 + s2*t22 ) * diag_D_k(u)
-          + ( s2*t11 + 2.0*sc*t12 + c2*t22 ) * diag_D_k(v);
+        double dL  = eps1*(Buu*c + Bvu*s) + (Bvv*c - Buv*s);
+        double dK  = ( c2*t11 + 2.0*sc*t12 + s2*t22 ) * diag_D_k(u)
+          + ( s2*t11 - 2.0*sc*t12 + c2*t22 ) * diag_D_k(v);
         return dL - 0.5*dK;
       };
       auto logp_theta = [&](double th)->double{
-        th = wrap_angle(th);
         return logsumexp2(logp_cached(th, +1.0), logp_cached(th, -1.0));
       };
       
-      double theta = slice_sample_theta(logp_theta, 0.01, 50, 1000);
-      theta = wrap_angle(theta);
-
-      double lp_p = logp_cached(theta,+1.0), lp_m = logp_cached(theta,-1.0);
-      double eps1 = (R::runif(0,1) < std::exp(lp_p)/(std::exp(lp_p)+std::exp(lp_m))) ? 1.0 : -1.0;
-      
-      double c = std::cos(theta), s = std::sin(theta);
+      const double theta = slice_sample_theta(logp_theta);
+      const double c = std::cos(theta), s = std::sin(theta);
+      const double sign_log_odds = 2.0 * (Buu*c + Bvu*s);
+      const double eps1 = R::runif(0,1) < R::plogis(sign_log_odds, 0, 1, true, false) ? 1.0 : -1.0;
       givens_rotate_cols(mod_Q, u, v, c, s, eps1);
       givens_rotate_cols(AQ,   u, v, c, s, eps1);
-      arma::uvec idx = { (arma::uword)u, (arma::uword)v };
-      arma::mat R(2,2); R << eps1*c << -eps1*s << arma::endr
-                          <<     s  <<      c  << arma::endr;
-      QtF.rows(idx) = R.t() * QtF.rows(idx);
     }
     
     
@@ -337,7 +305,7 @@ Rcpp::List gibbs_factor_full_sigma_timed(
     t0 = clk::now();
     arma::mat E = Y - Gamma * Z;
     arma::mat Spost = S0 + E * E.t(); 
-    double nu_post = nu0 + n;
+
     t_Sigma_Setup += std::chrono::duration<double>(clk::now() - t0).count();
     
     // [4-A] Eigenvectors (Gamma_u) Update
@@ -353,17 +321,15 @@ Rcpp::List gibbs_factor_full_sigma_timed(
       auto logp_V = [&](double th) -> double {
         double c = std::cos(th), s = std::sin(th);
         double m_uu = M(u,u), m_vv = M(v,v), m_uv = M(u,v);
-        double m_uu_new = c*c*m_uu - 2.0*c*s*m_uv + s*s*m_vv;
-        double m_vv_new = s*s*m_uu + 2.0*c*s*m_uv + c*c*m_vv;
+        double m_uu_new = c*c*m_uu + 2.0*c*s*m_uv + s*s*m_vv;
+        double m_vv_new = s*s*m_uu - 2.0*c*s*m_uv + c*c*m_vv;
         return -0.5 * ( m_uu_new * inv_d_u(u) + m_vv_new * inv_d_u(v) );
       };
       
-      double theta = slice_sample_theta(logp_V, 0.1, 20);
-      if(std::abs(theta) > 1e-9){
-        double c = std::cos(theta), s = std::sin(theta);
-        givens_rotate_cols(Gamma_u, u, v, c, s, 1);
-        rotate_sym_matrix(M, u, v, c, s);
-      }
+      double theta = slice_sample_theta(logp_V);
+      double c = std::cos(theta), s = std::sin(theta);
+      givens_rotate_cols(Gamma_u, u, v, c, s, 1);
+      rotate_sym_matrix(M, u, v, c, s);
     }
     t_Sigma_Vec += std::chrono::duration<double>(clk::now() - t0).count();
     
@@ -372,7 +338,7 @@ Rcpp::List gibbs_factor_full_sigma_timed(
     for(int k=0; k<p; ++k){
       auto logp_lam = [&](double lam) -> double {
         if(lam < b0 || lam > b1) return -std::numeric_limits<double>::infinity();
-        double val = -0.5 * (nu_post + p + 1.0) * std::log(lam) - 0.5 * M(k,k) / lam;
+        double val = -posterior_exponent * std::log(lam) - 0.5 * M(k,k) / lam;
         double jac = 0.0;
         for(int j=0; j<p; ++j){
           if(j == k) continue;
@@ -380,7 +346,7 @@ Rcpp::List gibbs_factor_full_sigma_timed(
         }
         return val + jac;
       };
-      d_u(k) = slice_sample_interval(logp_lam, d_u(k), b0, b1, 0.5 * d_u(k));
+      d_u(k) = slice_sample_interval(logp_lam, d_u(k), b0, b1);
     }
     inv_d_u = 1.0 / d_u;
     t_Sigma_Val += std::chrono::duration<double>(clk::now() - t0).count();
