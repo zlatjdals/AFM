@@ -1,5 +1,3 @@
-# Utility functions for AFM simulation and empirical analyses
-
 symmetrize <- function(A) (A + t(A)) / 2
 
 spec_norm <- function(M) {
@@ -50,6 +48,13 @@ relative_norms <- function(Sighat, Sigtrue, SigInvHalf = NULL) {
   )
 }
 
+# Rcpp may return an eigenvalue vector as a k-by-1 matrix.
+draw_eigenvalues <- function(x, k) {
+  values <- if (is.matrix(x) && all(dim(x) == c(k, k))) diag(x) else as.numeric(x)
+  stopifnot(length(values) == k, all(is.finite(values)), all(values > 0))
+  values
+}
+
 mean_spike_cov <- function(draws, p, weights = NULL) {
   S <- length(draws$Gamma)
   if (is.null(weights)) weights <- rep(1 / S, S)
@@ -59,17 +64,16 @@ mean_spike_cov <- function(draws, p, weights = NULL) {
   acc <- matrix(0, p, p)
   for (s in seq_len(S)) {
     G <- matrix(draws$Gamma[[s]], nrow = p)
-    L <- draws$Lambda[[s]]
-    Ld <- if (is.null(dim(L))) diag(as.vector(L), nrow = k, ncol = k) else diag(diag(L), nrow = k, ncol = k)
-    acc <- acc + weights[s] * G %*% Ld %*% t(G)
+    lambda <- draw_eigenvalues(draws$Lambda[[s]], k)
+    acc <- acc + weights[s] * tcrossprod(sweep(G, 2, sqrt(lambda), "*"))
   }
   acc
 }
 
-mean_Gamma_sqrtLambda <- function(draws, align = c("none", "sign"), p) {
+mean_Gamma_sqrtLambda <- function(draws, align = c("none", "sign"), p, reference = NULL) {
   align <- match.arg(align)
   S <- length(draws$Gamma)
-  G_ref <- matrix(draws$Gamma[[1]], nrow = p)
+  G_ref <- if (is.null(reference)) matrix(draws$Gamma[[1]], nrow = p) else reference
   k <- ncol(G_ref)
   acc <- matrix(0, nrow = p, ncol = k)
   align_sign <- function(G, G0) {
@@ -79,10 +83,9 @@ mean_Gamma_sqrtLambda <- function(draws, align = c("none", "sign"), p) {
   }
   for (s in seq_len(S)) {
     G <- matrix(draws$Gamma[[s]], nrow = p)
-    L <- draws$Lambda[[s]]
-    Ld <- if (is.null(dim(L))) diag(sqrt(as.vector(L)), nrow = k, ncol = k) else diag(sqrt(diag(L)), nrow = k, ncol = k)
+    lambda <- draw_eigenvalues(draws$Lambda[[s]], k)
     if (align == "sign") G <- align_sign(G, G_ref)
-    acc <- acc + G %*% Ld
+    acc <- acc + sweep(G, 2, sqrt(lambda), "*")
   }
   acc / S
 }
