@@ -1,399 +1,279 @@
 #include <RcppArmadillo.h>
-#include <chrono>
+#include <algorithm>
+#include <string>
 #include <cmath>
 #include <functional>
 #include <limits>
 
 // [[Rcpp::depends(RcppArmadillo)]]
+// [[Rcpp::plugins(cpp11)]]
 
-using namespace Rcpp;
-using namespace arma;
-using namespace std;
+namespace hafm {
+constexpr double pi = 3.14159265358979323846;
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
-// =================================================================================
-// 0. Utility functions (slice sampler, math, and rotations)
-// =================================================================================
-
-// Inverse-Gamma
-double rinv_gamma(double alpha, double beta){
-  return 1.0 / R::rgamma(alpha, 1.0 / beta);
+inline void rotate(arma::mat& Q, int u, int v, double theta, double sign) {
+  arma::vec x = Q.col(u), y = Q.col(v);
+  const double c = std::cos(theta), s = std::sin(theta);
+  Q.col(u) = sign * (c*x - s*y);
+  Q.col(v) = s*x + c*y;
 }
 
-// Givens Rotation for Columns (Q updated)
-inline void givens_rotate_cols(arma::mat& Q, int u, int v, double c, double s, double eps1){
-  arma::vec cu = Q.col(u);
-  arma::vec cv = Q.col(v);
-  Q.col(u) =  eps1 * (c * cu + s * cv);
-  Q.col(v) =  -s * cu + c * cv;
+inline double logadd(double x, double y) {
+  const double m = std::max(x,y);
+  return m + std::log(std::exp(x-m) + std::exp(y-m));
 }
 
-inline double logsumexp2(double a, double b){
-  double m = std::max(a,b);
-  return m + std::log(std::exp(a-m) + std::exp(b-m));
-}
-
-// Givens Rotation for Symmetric Matrix M update (M = R^T M R)
-// Efficient O(p) update
-inline void rotate_sym_matrix(arma::mat& M, int u, int v, double c, double s){
-  int p = M.n_rows;
-  
-  arma::vec Mu = M.col(u); // copy
-  arma::vec Mv = M.col(v); // copy
-  
-  double m_uu = M(u,u);
-  double m_vv = M(v,v);
-  double m_uv = M(u,v);
-  
-  double m_uu_new = c*c*m_uu + 2.0*c*s*m_uv + s*s*m_vv;
-  double m_vv_new = s*s*m_uu - 2.0*c*s*m_uv + c*c*m_vv;
-  double m_uv_new = c*s*(m_vv - m_uu) + (c*c - s*s)*m_uv;
-  
-  for(int k=0; k<p; ++k){
-    if(k == u || k == v) continue;
-    double muk = Mu(k);
-    double mvk = Mv(k);
-    
-    M(k,u) = M(u,k) = c * muk + s * mvk;
-    M(k,v) = M(v,k) = -s * muk + c * mvk;
+// A whole-circle slice bracket. Zero denotes the current orientation.
+double angle_slice(const std::function<double(double)>& logp) {
+  const double level = logp(0) + std::log(R::runif(0,1));
+  double left = -2*pi*R::runif(0,1), right = left + 2*pi;
+  for (int trial=0; trial<10000; ++trial) {
+    const double theta = R::runif(left,right);
+    if (logp(theta) >= level) return theta;
+    if (theta < 0) left = theta; else right = theta;
   }
-  
-  M(u,u) = m_uu_new;
-  M(v,v) = m_vv_new;
-  M(u,v) = M(v,u) = m_uv_new;
+  Rcpp::stop("Hierarchical AFM angle slice failed to find the slice");
+  return 0;
 }
 
-// Random Pairs generator
-inline std::vector<std::pair<int,int>> make_random_pairs(int p){
-  arma::uvec perm = arma::randperm(p);
-  std::vector<std::pair<int,int>> pairs;
-  for(int i=0; i+1<p; i+=2)
-    pairs.emplace_back( (int)perm[i], (int)perm[i+1] );
+struct IWDraw { arma::mat covariance, precision; };
 
-  return pairs;
-}
-
-// Cut the circle at the first uniform proposal. Zero is the current angle.
-inline double slice_sample_theta(const std::function<double(double)>& logp) {
-  const double log_current = logp(0.0);
-  if (!std::isfinite(log_current)) Rcpp::stop("Invalid initial circular slice density");
-  const double height = log_current - R::rexp(1.0);
-  double theta = R::runif(0.0, 2.0 * M_PI);
-  double left = theta - 2.0 * M_PI, right = theta;
-  while (true) {
-    if (logp(theta) >= height) return theta;
-    if (theta < 0.0) left = theta; else right = theta;
-    theta = R::runif(left, right);
-    Rcpp::checkUserInterrupt();
+// Psi=L L'; Bartlett B B'~Wishart(df,I).
+// Sigma=L (B B')^{-1} L', precision=L^{-T} B B' L^{-1}.
+IWDraw inverse_wishart(const arma::mat& Psi, double df) {
+  const int p = Psi.n_rows;
+  if (df <= p-1 || !std::isfinite(df)) Rcpp::stop("Invalid IW degrees of freedom");
+  arma::mat L;
+  if (!arma::chol(L,Psi,"lower")) Rcpp::stop("IW scale is not positive definite");
+  arma::mat B(p,p,arma::fill::zeros);
+  for (int i=0; i<p; ++i) {
+    B(i,i) = std::sqrt(R::rchisq(df-i));
+    for (int j=0; j<i; ++j) B(i,j) = R::rnorm(0,1);
   }
+  const arma::mat K = arma::solve(arma::trimatl(B), L.t());
+  const arma::mat J = arma::solve(arma::trimatu(L.t()), B);
+  return {K.t()*K, J*J.t()};
 }
 
-// The full, fixed support is also a valid initial bracket for disconnected slices.
-inline double slice_sample_interval(const std::function<double(double)>& logp,
-                                    double current, double left, double right) {
-  const double log_current = logp(current);
-  if (!std::isfinite(log_current)) Rcpp::stop("Invalid initial slice density");
-  const double height = log_current - R::rexp(1.0);
-  while (true) {
-    const double proposal = R::runif(left, right);
-    if (logp(proposal) >= height) return proposal;
-    if (proposal < current) left = proposal; else right = proposal;
-    Rcpp::checkUserInterrupt();
+struct PairDensity {
+  double t11,t22,t12,b11,b21,b12,b22,d1,d2;
+  double operator()(double theta, double sign) const {
+    const double c=std::cos(theta), s=std::sin(theta);
+    const double linear=sign*(c*b11-s*b21)+s*b12+c*b22;
+    const double quadratic=d1*(c*c*t11-2*c*s*t12+s*s*t22)
+      +d2*(s*s*t11+2*c*s*t12+c*c*t22);
+    return linear-0.5*quadratic;
   }
+};
+
+PairDensity pair_density(const arma::mat& Q, const arma::mat& AQ,
+                         const arma::mat& QtF, const arma::vec& D,
+                         int u, int v, int k) {
+  return {arma::dot(Q.col(u),AQ.col(u)), arma::dot(Q.col(v),AQ.col(v)),
+    arma::dot(Q.col(u),AQ.col(v)), u<k?QtF(u,u):0, u<k?QtF(v,u):0,
+    v<k?QtF(u,v):0, v<k?QtF(v,v):0, D(u), D(v)};
 }
 
-// =================================================================================
-// 1. MAIN GIBBS FUNCTION (With Timing)
-// =================================================================================
+void update_rows(arma::mat& QtF, int u, int v, double theta, double sign) {
+  arma::rowvec x=QtF.row(u), y=QtF.row(v);
+  const double c=std::cos(theta), s=std::sin(theta);
+  // Exactly T' QtF for Q_new=Q T, including the reflection sign.
+  QtF.row(u)=sign*(c*x-s*y);
+  QtF.row(v)=s*x+c*y;
+}
+
+arma::mat complete_haar(const arma::mat& U) {
+  const int p=U.n_rows,k=U.n_cols;
+  const arma::mat N=arma::null(U.t());
+  arma::mat H,R;
+  arma::qr_econ(H,R,arma::randn<arma::mat>(p-k,p-k));
+  for (int j=0;j<p-k;++j) if (R(j,j)<0) H.col(j)*=-1;
+  return arma::join_rows(U,N*H);
+}
+}
+
+
+// A single-file implementation of the manuscript's two static AFM priors.
+// X has observations in rows. Both methods use a full, untruncated Sigma_e.
+// (H) samples s ~ Gamma(alpha_s, rate=beta_s); (EB) fixes it at the clipped
+// residual sample trace. The unit-noise simulation uses kappa=5 and one U sweep.
+//
+// Rcpp::sourceCpp("src/static_afm_sampler.cpp")
+// gibbs_factor_full_sigma_timed(X, 3, 20000, 10000, 10, method="H")
+// gibbs_factor_full_sigma_timed(X, 3, 20000, 10000, 10, method="EB",
+//                              s_lower=0.5, s_upper=2)
 
 // [[Rcpp::export]]
 Rcpp::List gibbs_factor_full_sigma_timed(
-    const arma::mat &X, int k,
-    int iter, int burnin, int thin,
-    arma::vec &a_vec, double q_hyper,
-    double nu0, const arma::mat &S0,
-    double b0, double b1, // Eigenvalue constraints
-    const arma::mat &Gamma_init,
-    const arma::vec &Lambda_init,
-    const arma::mat &Z_init,
-    const arma::mat &Sigma_init,
-    bool verbose = false
-){
-  // Set up timers
-  using clk = std::chrono::steady_clock;
-  auto wall_start = clk::now(); // start wall-clock timer
-  
-  // Accumulated timing variables (seconds)
-  double t_Z = 0.0;
-  double t_Lambda = 0.0;
-  double t_Gamma = 0.0;
-  double t_Sigma_Setup = 0.0; // E and Spost calculations
-  double t_Sigma_Vec = 0.0;   // eigenvector rotations (Step A)
-  double t_Sigma_Val = 0.0;   // eigenvalue sampling (Step B)
-  
-  // Basic setup
-  int n = X.n_rows, p = X.n_cols;
-  arma::mat Y = X.t(); 
-  
-  if (k < 1 || k >= p || iter < 1 || burnin < 0 || burnin >= iter || thin < 1)
-    stop("Require 1 <= k < p, 0 <= burnin < iter, and thin >= 1");
-  if (a_vec.n_elem == 0 || a_vec(0) == 0) {
-    if (k >= std::min(n, p)) stop("A5 requires a nonempty sample noise spectrum");
-    // A5 permits the mean of the trailing min(n,p)-k sample eigenvalues for t.
-    arma::vec values;
-    if (p > n) eig_sym(values, X * X.t() / n);
-    else eig_sym(values, X.t() * X / n);
-    values = reverse(values);
-    double t = mean(values.tail(values.n_elem - k));
-    if (!(t > 0.0 && values(k - 1) > t)) stop("A5 requires positive, separated spikes");
-    a_vec = 2.0 + (n * t / 2.0) / (values.head(k) - t);
+    const arma::mat& X, int k, int iter, int burnin, int thin,
+    Rcpp::Nullable<Rcpp::NumericVector> a_vec = R_NilValue, double q_hyper = 4,
+    double nu0 = NA_REAL, Rcpp::Nullable<Rcpp::NumericMatrix> S0 = R_NilValue,
+    double b0 = NA_REAL, double b1 = NA_REAL,
+    Rcpp::Nullable<Rcpp::NumericMatrix> Gamma_init = R_NilValue,
+    Rcpp::Nullable<Rcpp::NumericVector> Lambda_init = R_NilValue,
+    Rcpp::Nullable<Rcpp::NumericMatrix> Z_init = R_NilValue,
+    Rcpp::Nullable<Rcpp::NumericMatrix> Sigma_init = R_NilValue,
+    bool verbose = false, std::string method = "H", double kappa = 5.0,
+    double alpha_s = 2.0, double beta_s = 2.0, double s_lower = 0.5,
+    double s_upper = 2.0, double s_init = NA_REAL) {
+  const int n = X.n_rows, p = X.n_cols;
+  const bool hierarchical = method == "H";
+  if (!hierarchical && method != "EB") Rcpp::stop("method must be H or EB");
+  if (n < 1 || k < 1 || k >= p || !X.is_finite() ||
+      burnin < 0 || iter <= burnin || thin < 1)
+    Rcpp::stop("Require finite X, 1 <= k < p, 0 <= burnin < iter and thin >= 1");
+  if (!(kappa > 0 && q_hyper > 0) || !std::isfinite(kappa) || !std::isfinite(q_hyper))
+    Rcpp::stop("kappa and q_hyper must be finite and positive");
+  const double r_n = kappa * p;
+  const double q_p = p + 1 + 2*r_n;
+  if (!std::isfinite(q_p) || std::abs(2*r_n - std::round(2*r_n)) > 1e-10)
+    Rcpp::stop("Require finite IW degrees of freedom and integer 2*kappa*p");
+  if (hierarchical && (!(alpha_s > 0 && beta_s > 0) || !std::isfinite(alpha_s + beta_s)))
+    Rcpp::stop("Gamma shape and rate must be finite and positive");
+  if (!hierarchical && (k >= n || !(0 < s_lower && s_lower < s_upper) ||
+                        !std::isfinite(s_upper) || !R_IsNA(s_init)))
+    Rcpp::stop("EB requires k < n, finite 0 < s_lower < s_upper, and no s_init");
+
+  // Accept the old call sites verbatim. Custom truncated-IW settings have
+  // no equivalent in this prior; never silently reinterpret those values.
+  if (!R_IsNA(nu0) || S0.isNotNull() || !R_IsNA(b0) || !R_IsNA(b1)) {
+    if ((!R_IsNA(nu0) && nu0 != 2.0*p + 1) || (!R_IsNA(b0) && b0 != 0.5) ||
+        (!R_IsNA(b1) && b1 != 2))
+      Rcpp::stop("For H/EB use kappa and (for EB) s_lower/s_upper; omit nu0, S0, b0, b1");
+    if (S0.isNotNull()) {
+      const arma::mat legacy_scale = Rcpp::as<arma::mat>(S0.get());
+      if (legacy_scale.n_rows != X.n_cols || legacy_scale.n_cols != X.n_cols ||
+          !arma::approx_equal(legacy_scale, arma::eye(p,p), "absdiff", 0))
+        Rcpp::stop("A custom S0 cannot specify the H/EB prior; use kappa and method");
+    }
+    Rcpp::Rcout << "AFM (" << method << ") uses kappa; legacy nu0/S0/b0/b1 do not enter this prior.\n";
   }
-  if (a_vec.n_elem != static_cast<unsigned>(k) || !a_vec.is_finite() ||
-      any(a_vec <= 1.0) || !(q_hyper > 0.0))
-    stop("Require k inverse-gamma shapes a_j > 1 and h > 0");
+  arma::vec shape(k, arma::fill::value(2.0));
+  if (a_vec.isNotNull()) {
+    const arma::vec input = Rcpp::as<arma::vec>(a_vec.get());
+    if (input.n_elem == 1) shape.fill(input(0));
+    else if (input.n_elem == shape.n_elem) shape = input;
+    else Rcpp::stop("a_vec must contain one value or k values");
+    if (!shape.is_finite() || arma::any(shape <= 1) || arma::any(shape != shape(0)))
+      Rcpp::stop("Both manuscript specifications use a common fixed a > 1");
+  }
+  if (Z_init.isNotNull()) {
+    // The first Gibbs step draws Z afresh.
+    const Rcpp::NumericMatrix initial_scores(Z_init.get());
+    if (initial_scores.nrow() != k || initial_scores.ncol() != n)
+      Rcpp::stop("Z_init must be k by n");
+  }
 
-  // Public nu0 is conventional IW degrees of freedom. The paper uses the
-  // determinant exponent (nu0 + p + 1)/2 for the same prior.
-  const double posterior_exponent = 0.5 * (nu0 + p + 1.0) + 0.5 * n;
+  arma::mat Sigma, U, precision;
+  arma::vec lambda, sample_values;
+  arma::mat sample_vectors;
+  double bulk = 1.0;
+  if (!hierarchical || Gamma_init.isNull() || Lambda_init.isNull() ||
+      (R_IsNA(s_init) && Sigma_init.isNull())) {
+    // Sum the trailing sample eigenvalues to avoid subtracting two large traces.
+    arma::eig_sym(sample_values, sample_vectors, X.t()*X/n);
+    if (k < n)
+      bulk = std::max(0.0, arma::accu(sample_values.head(p-k))) / (p*(1.0-double(k)/n));
+  }
+  if (Sigma_init.isNotNull()) {
+    Sigma = Rcpp::as<arma::mat>(Sigma_init.get());
+    if (Sigma.n_rows != X.n_cols || Sigma.n_cols != X.n_cols ||
+        !Sigma.is_finite() || !Sigma.is_symmetric(1e-10) || !arma::inv_sympd(precision,Sigma))
+      Rcpp::stop("Sigma_init must be a positive definite p by p covariance");
+  }
+  double s;
+  if (!hierarchical) s = std::max(s_lower, std::min(s_upper, bulk));
+  else if (!R_IsNA(s_init)) s = s_init;
+  else if (Sigma_init.isNotNull()) s = arma::trace(Sigma)/p;
+  else s = bulk > 0 ? 0.5*bulk : 1.0;
+  if (!(s > 0) || !std::isfinite(s)) Rcpp::stop("Invalid initial noise scale");
+  if (Sigma_init.isNull()) {
+    Sigma = s*arma::eye(p,p);
+    precision = arma::eye(p,p)/s;
+  }
+  if (Gamma_init.isNotNull()) U = Rcpp::as<arma::mat>(Gamma_init.get());
+  else U = arma::fliplr(sample_vectors.tail_cols(k));
+  if (Lambda_init.isNotNull()) lambda = Rcpp::as<arma::vec>(Lambda_init.get());
+  else {
+    lambda = arma::reverse(sample_values.tail(k)) - p*s/n;
+    lambda.transform([](double x) {return 0.6*std::max(x, 0.5);});
+  }
+  if (U.n_rows != X.n_cols || U.n_cols != static_cast<unsigned>(k) || !U.is_finite() ||
+      arma::abs(U.t()*U-arma::eye(k,k)).max() > 1e-7 || lambda.n_elem != U.n_cols ||
+      !lambda.is_finite() || arma::any(lambda <= 0))
+    Rcpp::stop("Require orthonormal initial directions and k positive initial eigenvalues");
 
-  // Initial values
-  arma::mat Gamma = Gamma_init;
-  arma::vec Lambda = Lambda_init;
-  arma::mat Z = Z_init;
-  
-  // Sigma State (Eigen-decomposition)
-  arma::vec d_u; 
-  arma::mat Gamma_u; 
-  eig_sym(d_u, Gamma_u, Sigma_init); 
-  if (!(b0 > 0 && b1 > b0) || d_u.min() < b0 || d_u.max() > b1)
-    stop("Initial residual eigenvalues must lie within the positive prior bounds");
-  // Identity starts have tied eigenvalues, where the spectral Jacobian is zero.
-  if (any(diff(d_u) == 0.0))
-    d_u = 0.9999 * d_u + 0.0001 * linspace<vec>(b0, b1, p);
-  arma::vec inv_d_u = 1.0 / d_u;
-  arma::mat Sigma = Sigma_init; 
-  
-  // Gamma Null Space
-  arma::mat Gamma_perp = null(Gamma.t());
-  
-  // Storage
-  std::vector<arma::mat> out_Gamma, out_Sigma;
-  std::vector<arma::vec> out_Lambda;
-  
-  // Workspace
-  arma::mat SInvY(p, n), Vmat(k, k), Ck(k, k), MU(k, n), S_Z(k, k);
-  
-  Rcpp::RNGScope scope;
-  
-  for(int it=0; it < iter; ++it){
-    
-    // -------------------------------------------------------
-    // 1. Update Z (latent factors)
-    // -------------------------------------------------------
-    auto t0 = clk::now(); // start timer
-    
-    arma::mat tmp = Gamma_u.t() * Y; 
-    tmp.each_col() %= inv_d_u;       
-    SInvY = Gamma_u * tmp;           
-    
-    arma::vec inv_sqrt_d = sqrt(inv_d_u);
-    arma::mat W = Gamma_u.t() * Gamma; 
-    W.each_col() %= inv_sqrt_d;
-    arma::mat GtSigInvG = W.t() * W;
-    
-    arma::mat Lminv = diagmat(1.0 / Lambda);
-    Vmat = inv_sympd(Lminv + GtSigInvG);
-    if(!chol(Ck, Vmat, "lower")) stop("Cholesky failed in Z-step");
-    
-    MU = Vmat * (Gamma.t() * SInvY);
-    for(int i=0; i<n; i++) Z.col(i) = MU.col(i) + Ck * randn<vec>(k);
-    
-    t_Z += std::chrono::duration<double>(clk::now() - t0).count(); // stop timer and accumulate
-    
-    // -------------------------------------------------------
-    // 2. Update Lambda
-    // -------------------------------------------------------
-    t0 = clk::now();
-    
-    for(int j=0; j<k; j++){
-      double alpha_post = a_vec(j) - 1.0 + 0.5 * n;
-      double beta_post  = 0.5 * q_hyper + 0.5 * accu(square(Z.row(j)));
-      Lambda(j) = rinv_gamma(alpha_post, beta_post);
-    }
-    
-    t_Lambda += std::chrono::duration<double>(clk::now() - t0).count();
-    
-    // -------------------------------------------------------
-    // 3. Update Gamma (factor loadings)
-    // -------------------------------------------------------
-    t0 = clk::now();
-    
-    // Keep the basic Gamma update structure
-    S_Z = Z * Z.t();
-    arma::vec eigval_Sz; arma::mat eigvec_Sz;
-    eig_sym(eigval_Sz, eigvec_Sz, S_Z);
-    eigval_Sz = arma::reverse(eigval_Sz); 
-    eigvec_Sz = arma::fliplr(eigvec_Sz);
-    
-    arma::mat F = SInvY * Z.t();
-    arma::mat mod_F = join_horiz(F * eigvec_Sz, arma::zeros<arma::mat>(p, p - k));
-    arma::mat mod_Q = join_horiz(Gamma * eigvec_Sz, Gamma_perp);
-    arma::vec diag_D_k = arma::join_cols(eigval_Sz , arma::zeros<arma::vec>(p - k));
-    
-    arma::mat T_A = Gamma_u.t() * mod_Q;
-    T_A.each_col() %= inv_d_u;
-    arma::mat AQ = Gamma_u * T_A;
-    const arma::mat QtF = mod_Q.t() * mod_F;   // p×p
-    
-    // Detailed rotation logic follows the same structure as before
-    auto pairs_g = make_random_pairs(p);
-    for(const auto& pr : pairs_g){
-      int u = std::min(pr.first, pr.second);
-      int v = std::max(pr.first, pr.second);
-      if(u >= k && v >= k) { 
-        double th = R::runif(-M_PI, M_PI);
-        double eps1  = (R::runif(0.0, 1.0) < 0.5) ? -1.0 : 1.0;
-        double c = std::cos(th), s = std::sin(th);
-        givens_rotate_cols(mod_Q, u, v, c, s, eps1);
-        givens_rotate_cols(AQ, u, v, c, s, eps1);
-        
-        continue;
+  const arma::mat Y = X.t();
+  arma::mat Q = hafm::complete_haar(U);
+  const int retained = 1 + (iter - burnin - 1)/thin;
+  Rcpp::List directions(retained), eigenvalues(retained), residuals(retained);
+  Rcpp::NumericVector scales(retained);
+  Rcpp::IntegerVector iterations(retained);
+  for (int it=0; it<iter; ++it) {
+    const arma::mat precisionY = precision*Y;
+    const arma::mat V = arma::inv_sympd(arma::diagmat(1/lambda) + U.t()*precision*U);
+    const arma::mat C = arma::chol(V,"lower");
+    const arma::mat Z = V*(U.t()*precisionY) + C*arma::randn<arma::mat>(k,n);
+    for (int j=0; j<k; ++j)
+      lambda(j) = 1/R::rgamma(shape(j)+0.5*n-1, 2/(q_hyper+arma::dot(Z.row(j),Z.row(j))));
+
+    // One sweep of the archived signed-pair rotation kernel.
+    arma::vec dz;
+    arma::mat O;
+    arma::eig_sym(dz,O,Z*Z.t());
+    Q.cols(0,k-1) = U*O;
+    arma::vec D(p,arma::fill::zeros);
+    D.head(k) = dz;
+    const arma::mat F = precisionY*Z.t()*O;
+    arma::mat AQ = precision*Q, QtF = Q.t()*F;
+    const arma::uvec order = arma::randperm(p);
+    for (int pair=0; pair<(p+1)/2; ++pair) {
+      int u = order(2*pair);
+      // For odd p the production sweep pairs the last column once more.
+      int v = 2*pair+1 < p ? order(2*pair+1) : order(static_cast<int>(R::runif(0,p-1)));
+      if (u > v) std::swap(u,v);
+      double theta, sign;
+      if (u >= k) {
+        theta = R::runif(-hafm::pi,hafm::pi);
+        sign = R::runif(0,1)<0.5 ? -1.0 : 1.0;
+      } else {
+        const auto density = hafm::pair_density(Q,AQ,QtF,D,u,v,k);
+        theta = hafm::angle_slice([&](double t) {return hafm::logadd(density(t,1),density(t,-1));});
+        const double lp = density(theta,1), lm = density(theta,-1);
+        sign = R::runif(0,1)<std::exp(lp-hafm::logadd(lp,lm)) ? 1.0 : -1.0;
       }
-      // Loading rotation logic; extend here if needed
-      // Log-likelihood contribution using only scalar summaries
-      const arma::vec& g1 = mod_Q.col(u);
-      const arma::vec& g2 = mod_Q.col(v);
-      double t11 = arma::dot(g1, AQ.col(u));
-      double t22 = arma::dot(g2, AQ.col(v));
-      double t12 = arma::dot(g1, AQ.col(v));
-      double Buu = QtF(u,u), Bvu = QtF(v,u), Buv = QtF(u,v), Bvv = QtF(v,v);
-      
-      auto logp_cached = [&](double th, double eps1)->double{
-        double c = std::cos(th), s = std::sin(th);
-        double c2=c*c, s2=s*s, sc=s*c;
-        double dL  = eps1*(Buu*c + Bvu*s) + (Bvv*c - Buv*s);
-        double dK  = ( c2*t11 + 2.0*sc*t12 + s2*t22 ) * diag_D_k(u)
-          + ( s2*t11 - 2.0*sc*t12 + c2*t22 ) * diag_D_k(v);
-        return dL - 0.5*dK;
-      };
-      auto logp_theta = [&](double th)->double{
-        return logsumexp2(logp_cached(th, +1.0), logp_cached(th, -1.0));
-      };
-      
-      const double theta = slice_sample_theta(logp_theta);
-      const double c = std::cos(theta), s = std::sin(theta);
-      const double sign_log_odds = 2.0 * (Buu*c + Bvu*s);
-      const double eps1 = R::runif(0,1) < R::plogis(sign_log_odds, 0, 1, true, false) ? 1.0 : -1.0;
-      givens_rotate_cols(mod_Q, u, v, c, s, eps1);
-      givens_rotate_cols(AQ,   u, v, c, s, eps1);
+      hafm::rotate(Q,u,v,theta,sign);
+      hafm::rotate(AQ,u,v,theta,sign);
+      hafm::update_rows(QtF,u,v,theta,sign);
     }
-    
-    
-    Gamma = mod_Q.cols(0, k-1) * eigvec_Sz.t();
-    Gamma_perp = mod_Q.cols(k, p-1);
-    
-    t_Gamma += std::chrono::duration<double>(clk::now() - t0).count();
-    
-    // -------------------------------------------------------
-    // 4. Update Sigma_u (eigen-decomposition Gibbs step)
-    // -------------------------------------------------------
-    
-    // [4-0] Setup (E, Spost)
-    t0 = clk::now();
-    arma::mat E = Y - Gamma * Z;
-    arma::mat Spost = S0 + E * E.t(); 
+    U = Q.cols(0,k-1)*O.t();
+    Q.cols(0,k-1) = U;
 
-    t_Sigma_Setup += std::chrono::duration<double>(clk::now() - t0).count();
-    
-    // [4-A] Eigenvectors (Gamma_u) Update
-    t0 = clk::now();
-    arma::mat M = Gamma_u.t() * Spost * Gamma_u; // V^T S V
-    
-    auto pairs_s = make_random_pairs(p); 
-    for(const auto& pr : pairs_s){
-      int u = pr.first;
-      int v = pr.second;
-      if(u == v) continue;
-      
-      auto logp_V = [&](double th) -> double {
-        double c = std::cos(th), s = std::sin(th);
-        double m_uu = M(u,u), m_vv = M(v,v), m_uv = M(u,v);
-        double m_uu_new = c*c*m_uu + 2.0*c*s*m_uv + s*s*m_vv;
-        double m_vv_new = s*s*m_uu - 2.0*c*s*m_uv + c*c*m_vv;
-        return -0.5 * ( m_uu_new * inv_d_u(u) + m_vv_new * inv_d_u(v) );
-      };
-      
-      double theta = slice_sample_theta(logp_V);
-      double c = std::cos(theta), s = std::sin(theta);
-      givens_rotate_cols(Gamma_u, u, v, c, s, 1);
-      rotate_sym_matrix(M, u, v, c, s);
+    const arma::mat E = Y-U*Z;
+    arma::mat Psi = E*E.t();
+    Psi.diag() += 2*r_n*s;
+    const auto noise = hafm::inverse_wishart(Psi,q_p+n);
+    Sigma = noise.covariance;
+    precision = noise.precision;
+    if (hierarchical) {
+      const double posterior_rate = beta_s + r_n*arma::trace(precision);
+      s = R::rgamma(alpha_s + 0.5*p*q_p, 1/posterior_rate);
     }
-    t_Sigma_Vec += std::chrono::duration<double>(clk::now() - t0).count();
-    
-    // [4-B] Eigenvalues (d_u) Update with Jacobian
-    t0 = clk::now();
-    for(int k=0; k<p; ++k){
-      auto logp_lam = [&](double lam) -> double {
-        if(lam < b0 || lam > b1) return -std::numeric_limits<double>::infinity();
-        double val = -posterior_exponent * std::log(lam) - 0.5 * M(k,k) / lam;
-        double jac = 0.0;
-        for(int j=0; j<p; ++j){
-          if(j == k) continue;
-          jac += std::log(std::abs(lam - d_u(j)));
-        }
-        return val + jac;
-      };
-      d_u(k) = slice_sample_interval(logp_lam, d_u(k), b0, b1);
+    if (!std::isfinite(s) || s<=0 || !lambda.is_finite() || !Sigma.is_finite())
+      Rcpp::stop("Nonfinite Gibbs state");
+    if (it>=burnin && (it-burnin)%thin==0) {
+      const int i = (it-burnin)/thin;
+      directions[i] = U;
+      eigenvalues[i] = lambda;
+      residuals[i] = Sigma;
+      scales[i] = s;
+      iterations[i] = it+1;
     }
-    inv_d_u = 1.0 / d_u;
-    t_Sigma_Val += std::chrono::duration<double>(clk::now() - t0).count();
-    
-    // Final reconstruction for output
-    Sigma = Gamma_u * diagmat(d_u) * Gamma_u.t();
-    
-    // -------------------------------------------------------
-    // Save draws and print progress
-    // -------------------------------------------------------
-    if(it >= burnin && ((it - burnin) % thin == 0)){
-      out_Gamma.push_back(Gamma);
-      out_Lambda.push_back(Lambda);
-      out_Sigma.push_back(Sigma);
-    }
-    
-    if(verbose && (it % 1000 == 0)){
-      Rcpp::Rcout << "Iter: " << it << " completed." << std::endl;
-    }
+    if (verbose && (it+1)%1000==0) Rcpp::Rcout << "Iteration " << it+1 << ", s=" << s << '\n';
     Rcpp::checkUserInterrupt();
   }
-  
-  // === Final timing report ===
-  double total_core = t_Z + t_Lambda + t_Gamma + t_Sigma_Setup + t_Sigma_Vec + t_Sigma_Val;
-  auto wall_sec = std::chrono::duration<double>(clk::now() - wall_start).count();
-  
-  Rcpp::Rcout << "\n============================================\n";
-  Rcpp::Rcout << "           Timing Report (Seconds)          \n";
-  Rcpp::Rcout << "============================================\n";
-  Rcpp::Rcout << "Total Wall Time  : " << wall_sec << " s\n";
-  Rcpp::Rcout << "Total Core Time  : " << total_core << " s (overhead: " << wall_sec - total_core << " s)\n\n";
-  
-  auto pct = [&](double t){ return (total_core > 0) ? 100.0 * t / total_core : 0.0; };
-  
-  Rcpp::Rcout << "1. Z step        : " << t_Z << " (" << pct(t_Z) << "%)\n";
-  Rcpp::Rcout << "2. Lambda step   : " << t_Lambda << " (" << pct(t_Lambda) << "%)\n";
-  Rcpp::Rcout << "3. Gamma step    : " << t_Gamma << " (" << pct(t_Gamma) << "%)\n";
-  Rcpp::Rcout << "4. Sigma (Total) : " << (t_Sigma_Setup + t_Sigma_Vec + t_Sigma_Val) 
-              << " (" << pct(t_Sigma_Setup + t_Sigma_Vec + t_Sigma_Val) << "%)\n";
-  Rcpp::Rcout << "   - Setup (E,S) : " << t_Sigma_Setup << "\n";
-  Rcpp::Rcout << "   - Vectors (V) : " << t_Sigma_Vec << "\n";
-  Rcpp::Rcout << "   - Values (d)  : " << t_Sigma_Val << "\n";
-  Rcpp::Rcout << "============================================\n";
-  
-  return Rcpp::List::create(
-    Named("Gamma") = out_Gamma,
-    Named("Lambda") = out_Lambda,
-    Named("Sigma") = out_Sigma
-  );
+  return Rcpp::List::create(Rcpp::Named("Gamma")=directions, Rcpp::Named("Lambda")=eigenvalues,
+    Rcpp::Named("Sigma")=residuals, Rcpp::Named("s")=scales, Rcpp::Named("method")=method,
+    Rcpp::Named("q_p")=q_p, Rcpp::Named("saved_iteration")=iterations);
 }
+
