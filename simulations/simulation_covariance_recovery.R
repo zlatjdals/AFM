@@ -1,8 +1,7 @@
-# Simulation case 1 for Bayesian approximate factor model
 # Usage:
-#   Rscript simulations/simulation_case1_covariance_recovery.R <seed_id> <p_index> <n_index> [output_dir]
+#   Rscript simulations/simulation_covariance_recovery.R <seed_id> <p_index> <n_index> [output_dir]
 # Example:
-#   Rscript simulations/simulation_case1_covariance_recovery.R 1 1 1 outputs/simulation/case1
+#   Rscript simulations/simulation_covariance_recovery.R 1 1 1 outputs/simulation/case1
 
 rm(list = ls())
 
@@ -48,30 +47,75 @@ generate_AFM_obs <- function(n, p, k, lambda) {
   U_noise <- t(mvtnorm::rmvnorm(n, mean = rep(0, p), sigma = Sigma_u))
   Y <- B %*% F_mat + U_noise
   Sigma <- B %*% t(B) + Sigma_u
-  list(Y = Y, Sigma = Sigma, Sigma_u = Sigma_u)
+  list(Y = Y, Sigma = Sigma, Sigma_u = Sigma_u, B = B)
+}
+
+# Save only what is needed to reconstruct the point losses and credible sets.
+# The last row is the factor space; its loss is squared Frobenius distance.
+common_rows <- function(method, values, basis, truth) {
+  j <- seq_along(values)
+  loss <- max(0, 2 * (length(j) - sum(crossprod(basis, truth$vectors[, j, drop = FALSE])^2)))
+  data.frame(method = method, target = c(paste0("lambda", j), "subspace"),
+             truth = c(truth$values[j], NA_real_), estimate = c(values, NA_real_),
+             subspace_loss = c(rep(NA_real_, length(j)), loss), lower = NA_real_, upper = NA_real_)
+}
+
+afm_common_results <- function(fit, sample_eigen, truth, k) {
+  Q <- sample_eigen$vectors
+  p <- nrow(Q)
+  M <- length(fit$Gamma)
+  stopifnot(identical(fit$method, "H"), M > 0L, length(fit$Lambda) == M)
+  lambda <- matrix(vapply(fit$Lambda, function(x) sort(draw_eigenvalues(x, k), decreasing = TRUE),
+                          numeric(k)), nrow = k)
+  # Each block of k columns is a draw of U. Its projector is invariant to column order.
+  U <- matrix(unlist(fit$Gamma, use.names = FALSE), nrow = p)
+  stopifnot(ncol(U) == k*M)
+  Pbar <- tcrossprod(U) / M
+  # Average the projector over sample-covariance symmetries. Repeated sample
+  # eigenvalues (in particular the null space) share one diagonal weight.
+  tol <- max(1, max(abs(sample_eigen$values))) * p * .Machine$double.eps
+  block <- cumsum(c(TRUE, abs(diff(sample_eigen$values)) > tol))
+  weights <- ave(colSums(Q * (Pbar %*% Q)), block, FUN = mean)
+  basis <- Q[, head(order(weights, decreasing = TRUE), k), drop = FALSE]
+  tab <- common_rows("AFM", rowMeans(lambda), basis, truth)
+  intervals <- apply(lambda, 1, quantile, probs = c(.025, .975), type = 7, names = FALSE)
+  overlap <- colSums(matrix(colSums(crossprod(basis, U)^2), nrow = k))
+  distances <- sqrt(pmax(0, 2 * (k - overlap)))
+  tab$lower <- c(intervals[1, ], 0)
+  tab$upper <- c(intervals[2, ], unname(quantile(distances, .95, type = 1)))
+  list(rows = tab, basis = basis)
 }
 
 AFM_data <- generate_AFM_obs(n, p, k, lambda)
 x <- t(AFM_data$Y)
 S <- crossprod(x) / n
-eigen_S <- eigen(S)
+eigen_S <- eigen(S, symmetric = TRUE)
 spiked_eigenvalue <- eigen_S$values[seq_len(k)]
 Sigma_true <- AFM_data$Sigma
 Sigma_u_true <- AFM_data$Sigma_u
+
+truth_common <- eigen(tcrossprod(AFM_data$B), symmetric = TRUE)
 
 ## Proposed AFM model
 iter <- as.integer(Sys.getenv("AFM_SIM_ITER", unset = "20000"))
 burnin <- floor(iter / 2)
 thin <- max(1L, floor(iter / 2000))
-nu <- 2 * p + 1
-S0 <- diag(p)
-
+stopifnot(iter >= 2L)
+# The AFM (H) chain in the paper uses its own seed and underdispersed PCA start.
+bulk <- (sum(diag(S)) - sum(spiked_eigenvalue)) / (p * (1 - k/n))
+s_init <- 0.5 * bulk
+U_init <- eigen_S$vectors[, seq_len(k), drop = FALSE]
+chain_seed <- 300000000 + (p == 500) * 10000000 + n * 100000 + (1000 + seed_id) * 10 + 1
+set.seed(chain_seed)
 result_AFM <- gibbs_factor_full_sigma_timed(
-  x, k, iter, burnin, thin,
-  a_vec = rep(2, k), q_hyper = 4, nu0 = nu, S0 = S0, b0 = 0.5, b1 = 2,
-  eigen_S$vectors[, seq_len(k)], spiked_eigenvalue,
-  Sigma_init = diag(1, p), Z_init = diag(1, k, n), verbose = TRUE
+  x, k, iter, burnin, thin, method = "H", kappa = 5, alpha_s = 2, beta_s = 2,
+  a_vec = rep(2, k), q_hyper = 4, Gamma_init = U_init,
+  Lambda_init = 0.6 * pmax(spiked_eigenvalue - p*s_init/n, 0.5),
+  Sigma_init = diag(s_init, p), s_init = s_init, verbose = TRUE
 )
+afm <- afm_common_results(result_AFM, eigen_S, truth_common, k)
+common_results <- afm$rows
+common_subspace_basis <- afm$basis
 Sigma_u_afm <- matrix(Reduce("+", result_AFM$Sigma) / length(result_AFM$Sigma), nrow = p)
 Sigma_afm <- mean_spike_cov(result_AFM, p) + Sigma_u_afm
 rm(result_AFM)
@@ -110,6 +154,15 @@ if (exists("em_mm_joint")) {
   message("Skipping PML baseline: em_mm_joint() was not found.")
 }
 
+for (method in intersect(c("PML", "SPOET"), names(Sigma_u_list))) {
+  common <- eigen(symmetrize(mat_list[[method]] - Sigma_u_list[[method]]), symmetric = TRUE)
+  j <- seq_len(k)
+  label <- if (method == "SPOET") "S-POET" else method
+  common_results <- rbind(common_results, common_rows(label, common$values[j],
+                          common$vectors[, j, drop = FALSE], truth_common))
+}
+common_results <- data.frame(p = p, n = n, seed = 1000 + seed_id, common_results)
 out_file <- file.path(out_dir, sprintf("n%d_p%d_seed%d.Rdata", n, p, 1000 + seed_id))
-save(mat_list, Sigma_u_list, file = out_file)
+save(mat_list, Sigma_u_list, common_results, common_subspace_basis, file = out_file)
 message("Saved: ", out_file)
+
